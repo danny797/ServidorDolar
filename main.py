@@ -21,7 +21,7 @@ app = Flask(__name__)
 # --- CONFIGURACIÓN DE CACHÉ Y TIMEOUTS ---
 CACHE_TTL_SECONDS = 180          # Refrescar cada 3 minutos
 BACKGROUND_INTERVAL_SECONDS = 180
-BCV_TIMEOUT = 5                  # Antes 10s (causaba 10s de espera cuando BCV no respondía)
+BCV_TIMEOUT = 3                  # Timeout corto porque bcv.org.ve suele bloquear IPs de la nube
 API_TIMEOUT = 4
 
 _session = requests.Session()
@@ -50,7 +50,7 @@ def consultar_binance(tipo_orden: str) -> float:
             "merchantCheck": False,
             "page": 1,
             "publisherType": None,
-            "rows": 20,  # 20 anuncios representativos es mucho más rápido que 100
+            "rows": 20,
             "tradeType": tipo_orden,
             "transAmount": "500",
         }
@@ -72,7 +72,7 @@ def consultar_binance(tipo_orden: str) -> float:
         return 0.0
 
 
-# --- FUNCIÓN 2: SCRAPING BCV (DÓLAR Y EURO JUNTOS) ---
+# --- FUNCIÓN 2: SCRAPING DIRECTO BCV (DÓLAR Y EURO) ---
 def obtener_tasas_bcv() -> dict:
     resultados = {"dolar": 0.0, "euro": 0.0}
     try:
@@ -90,17 +90,60 @@ def obtener_tasas_bcv() -> dict:
             texto = div_euro.find("strong").text.strip()
             resultados["euro"] = float(texto.replace(",", "."))
     except Exception as e:
-        logger.warning("Error raspando BCV: %s", e)
+        logger.warning("Error raspando BCV directo: %s", e)
     return resultados
 
 
-def obtener_dolarapi(tipo: str) -> float:
+# --- FUNCIÓN 3: ÚLTIMA TASA PUBLICADA POR BCV (INCLUYE PRÓXIMO DÍA HÁBIL) ---
+def obtener_ultimo_dolarapi_historico(moneda_path: str) -> tuple[float, str | None]:
+    """
+    Lee /v1/historicos/{dolares|euros}/oficial y toma la entrada con la fecha más reciente.
+    A diferencia de /v1/dolares/oficial, este endpoint ya incluye la nueva tasa publicada
+    por el BCV en la tarde para el siguiente día hábil.
+    """
     try:
-        resp = _session.get(f"https://ve.dolarapi.com/v1/dolares/{tipo}", timeout=API_TIMEOUT)
+        url = f"https://ve.dolarapi.com/v1/historicos/{moneda_path}/oficial"
+        resp = _session.get(url, timeout=API_TIMEOUT)
+        resp.raise_for_status()
+        registros = resp.json()
+        if not isinstance(registros, list) or not registros:
+            return 0.0, None
+        validos = [r for r in registros if r.get("promedio") and r.get("fecha")]
+        if not validos:
+            return 0.0, None
+        ultimo = max(validos, key=lambda r: str(r["fecha"]))
+        return float(ultimo["promedio"]), str(ultimo["fecha"])
+    except Exception as e:
+        logger.warning("Error consultando DolarApi histórico (%s): %s", moneda_path, e)
+        return 0.0, None
+
+
+def obtener_chitty_bcv() -> dict:
+    """Respaldo rápido en GitHub Pages con las últimas tasas USD y EUR publicadas por BCV."""
+    resultados = {"dolar": 0.0, "euro": 0.0}
+    try:
+        resp = _session.get(
+            "https://chitty400.github.io/chitty-bcv-api/latest.json",
+            timeout=API_TIMEOUT,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        tasas = data.get("tasas") or {}
+        resultados["dolar"] = float(tasas.get("usd") or data.get("tasa_bcv") or 0.0)
+        resultados["euro"] = float(tasas.get("eur") or 0.0)
+    except Exception as e:
+        logger.warning("Error consultando chitty-bcv-api: %s", e)
+    return resultados
+
+
+def obtener_dolarapi_actual(moneda_path: str, tipo: str) -> float:
+    try:
+        url = f"https://ve.dolarapi.com/v1/{moneda_path}/{tipo}"
+        resp = _session.get(url, timeout=API_TIMEOUT)
         resp.raise_for_status()
         return float(resp.json().get("promedio", 0.0))
     except Exception as e:
-        logger.warning("Error consultando DolarApi (%s): %s", tipo, e)
+        logger.warning("Error consultando DolarApi (%s/%s): %s", moneda_path, tipo, e)
         return 0.0
 
 
@@ -116,33 +159,71 @@ def obtener_factor_eur_usd() -> float:
 
 def calcular_tasas_en_vivo(previo: dict | None = None) -> dict:
     """Consulta todas las fuentes en paralelo con timeouts cortos y conserva valores previos ante fallos."""
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         f_bcv = pool.submit(obtener_tasas_bcv)
+        f_hist_usd = pool.submit(obtener_ultimo_dolarapi_historico, "dolares")
+        f_hist_eur = pool.submit(obtener_ultimo_dolarapi_historico, "euros")
+        f_chitty = pool.submit(obtener_chitty_bcv)
         f_buy = pool.submit(consultar_binance, "BUY")
         f_sell = pool.submit(consultar_binance, "SELL")
-        f_oficial_api = pool.submit(obtener_dolarapi, "oficial")
 
         tasas_bcv = f_bcv.result()
+        hist_usd, fecha_usd = f_hist_usd.result()
+        hist_eur, fecha_eur = f_hist_eur.result()
+        chitty = f_chitty.result()
         promedio_buy = f_buy.result()
         promedio_sell = f_sell.result()
-        oficial_api = f_oficial_api.result()
 
-    # A. Dólar Oficial: BCV > DolarApi > último valor válido en caché
-    oficial_bcv = tasas_bcv["dolar"]
-    if oficial_bcv > 0:
-        tasa_oficial = oficial_bcv
+    # A. Dólar Oficial: BCV directo > DolarApi histórico (última publicada) > chitty-bcv > DolarApi hoy > caché
+    if tasas_bcv["dolar"] > 0:
+        tasa_oficial = tasas_bcv["dolar"]
         fuente_oficial = "BCV"
-    elif oficial_api > 0:
-        tasa_oficial = oficial_api
-        fuente_oficial = "DolarApi"
-    elif previo and previo.get("oficial", 0.0) > 0:
-        tasa_oficial = previo["oficial"]
-        fuente_oficial = previo.get("fuente_oficial", "Cache")
+    elif hist_usd > 0:
+        tasa_oficial = hist_usd
+        fuente_oficial = "BCV (DolarApi)"
+    elif chitty["dolar"] > 0:
+        tasa_oficial = chitty["dolar"]
+        fuente_oficial = "BCV (Mirror)"
     else:
-        tasa_oficial = 0.0
-        fuente_oficial = "Error"
+        oficial_hoy = obtener_dolarapi_actual("dolares", "oficial")
+        if oficial_hoy > 0:
+            tasa_oficial = oficial_hoy
+            fuente_oficial = "DolarApi"
+        elif previo and previo.get("oficial", 0.0) > 0:
+            tasa_oficial = previo["oficial"]
+            fuente_oficial = previo.get("fuente_oficial", "Cache")
+        else:
+            tasa_oficial = 0.0
+            fuente_oficial = "Error"
 
-    # B. Dólar Paralelo: Binance BUY/SELL > DolarApi paralelo > último valor válido
+    # B. Euro Oficial: BCV directo > DolarApi histórico euro > chitty-bcv > DolarApi hoy > cálculo EUR/USD > caché
+    if tasas_bcv["euro"] > 0:
+        tasa_euro = tasas_bcv["euro"]
+        fuente_euro = "BCV"
+    elif hist_eur > 0:
+        tasa_euro = hist_eur
+        fuente_euro = "BCV (DolarApi)"
+    elif chitty["euro"] > 0:
+        tasa_euro = chitty["euro"]
+        fuente_euro = "BCV (Mirror)"
+    else:
+        euro_hoy = obtener_dolarapi_actual("euros", "oficial")
+        if euro_hoy > 0:
+            tasa_euro = euro_hoy
+            fuente_euro = "DolarApi"
+        else:
+            factor = obtener_factor_eur_usd()
+            if factor > 0 and tasa_oficial > 0:
+                tasa_euro = tasa_oficial * factor
+                fuente_euro = "Calculado (EUR/USD)"
+            elif previo and previo.get("euro", 0.0) > 0:
+                tasa_euro = previo["euro"]
+                fuente_euro = previo.get("fuente_euro", "Cache")
+            else:
+                tasa_euro = 0.0
+                fuente_euro = "Error"
+
+    # C. Dólar Paralelo: Binance BUY/SELL > DolarApi paralelo > último valor válido
     if promedio_buy > 0 and promedio_sell > 0:
         tasa_paralela = (promedio_buy + promedio_sell) / 2
         fuente_usdt = "Binance P2P"
@@ -153,7 +234,7 @@ def calcular_tasas_en_vivo(previo: dict | None = None) -> dict:
         tasa_paralela = promedio_sell
         fuente_usdt = "Binance P2P"
     else:
-        paralelo_api = obtener_dolarapi("paralelo")
+        paralelo_api = obtener_dolarapi_actual("dolares", "paralelo")
         if paralelo_api > 0:
             tasa_paralela = paralelo_api
             fuente_usdt = "DolarApi (Respaldo)"
@@ -164,23 +245,6 @@ def calcular_tasas_en_vivo(previo: dict | None = None) -> dict:
             tasa_paralela = 0.0
             fuente_usdt = "Error"
 
-    # C. Euro: BCV > cálculo con factor EUR/USD > último valor válido
-    euro_bcv = tasas_bcv["euro"]
-    if euro_bcv > 0:
-        tasa_euro = euro_bcv
-        fuente_euro = "BCV"
-    else:
-        factor = obtener_factor_eur_usd()
-        if factor > 0 and tasa_oficial > 0:
-            tasa_euro = tasa_oficial * factor
-            fuente_euro = "Calculado (EUR/USD)"
-        elif previo and previo.get("euro", 0.0) > 0:
-            tasa_euro = previo["euro"]
-            fuente_euro = previo.get("fuente_euro", "Cache")
-        else:
-            tasa_euro = 0.0
-            fuente_euro = "Error"
-
     return {
         "oficial": tasa_oficial,
         "paralelo": tasa_paralela,
@@ -188,6 +252,7 @@ def calcular_tasas_en_vivo(previo: dict | None = None) -> dict:
         "fuente": fuente_usdt,
         "fuente_oficial": fuente_oficial,
         "fuente_euro": fuente_euro,
+        "fecha_bcv": fecha_usd or fecha_eur,
         "actualizado_en": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -212,10 +277,13 @@ def refrescar_cache_sync(force: bool = False) -> dict:
                 _cache_data = nuevos
                 _cache_timestamp = time.monotonic()
             logger.info(
-                "Caché actualizado: oficial=%.2f, paralelo=%.2f, euro=%.2f",
+                "Caché actualizado: oficial=%.4f (%s), euro=%.4f (%s), paralelo=%.4f (%s)",
                 nuevos["oficial"],
-                nuevos["paralelo"],
+                nuevos["fuente_oficial"],
                 nuevos["euro"],
+                nuevos["fuente_euro"],
+                nuevos["paralelo"],
+                nuevos["fuente"],
             )
             return nuevos
         finally:
@@ -278,7 +346,6 @@ def tasas():
         datos["cache_edad_seg"] = round(edad, 1) if edad is not None else 0.0
         return jsonify(datos)
 
-    # Primera llamada en frío (o ?force=1): calcula en paralelo (máx ~5s) y cachea
     nuevos = refrescar_cache_sync(force=force)
     respuesta = dict(nuevos)
     respuesta["cache_edad_seg"] = 0.0
