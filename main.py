@@ -15,11 +15,12 @@ import urllib3
 
 try:
     import firebase_admin
-    from firebase_admin import credentials, firestore
+    from firebase_admin import credentials, firestore, messaging
 except ImportError:
     firebase_admin = None
     credentials = None
     firestore = None
+    messaging = None
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -282,11 +283,53 @@ def calcular_tasas_en_vivo(previo: dict | None = None) -> dict:
     }
 
 
+def _notificar_cambio_bcv_fcm(anterior_oficial: float, nuevos: dict) -> None:
+    """Envía push automático al tema 'tasas_bcv' solo cuando cambia la tasa oficial del BCV."""
+    if messaging is None or obtener_firestore() is None:
+        return
+    nuevo_bcv = float(nuevos.get("oficial") or 0.0)
+    nuevo_eur = float(nuevos.get("euro") or 0.0)
+    if anterior_oficial <= 0 or nuevo_bcv <= 0 or abs(nuevo_bcv - anterior_oficial) < 0.0001:
+        return
+
+    try:
+        fecha_bcv = str(nuevos.get("fecha_bcv") or "")
+        sufijo_fecha = f" ({fecha_bcv[8:10]}/{fecha_bcv[5:7]})" if len(fecha_bcv) == 10 else ""
+        titulo = f"📢 Nueva tasa BCV{sufijo_fecha}"
+        cuerpo = f"Dólar: {nuevo_bcv:,.2f} Bs"
+        if nuevo_eur > 0:
+            cuerpo += f"  |  Euro: {nuevo_eur:,.2f} Bs"
+
+        msg = messaging.Message(
+            notification=messaging.Notification(title=titulo, body=cuerpo),
+            data={
+                "oficial": str(nuevo_bcv),
+                "euro": str(nuevo_eur),
+                "fecha_bcv": fecha_bcv,
+            },
+            topic="tasas_bcv",
+        )
+        msg_id = messaging.send(msg)
+        logger.info("Notificación FCM enviada a tasas_bcv (%s): %s -> %s", msg_id, titulo, cuerpo)
+    except Exception as e:
+        logger.warning("Error enviando notificación FCM: %s", e)
+
+
 # --- PERSISTENCIA MENSUAL (1 DOC POR MES EN FIRESTORE) + PROMEDIO DIARIO P2P ---
 def _actualizar_registro_diario_y_firestore(nuevos: dict) -> None:
     hoy_vet = datetime.now(VET_TZ).strftime("%Y-%m-%d")
     mes_id = hoy_vet[:7]  # "YYYY-MM"
     db = obtener_firestore()
+
+    # Detectar tasa oficial previa desde Firestore para evitar notificaciones duplicadas al reiniciar
+    anterior_oficial = 0.0
+    if db is not None:
+        try:
+            latest_doc = db.collection("tasas_actuales").document("latest").get()
+            if latest_doc.exists:
+                anterior_oficial = float((latest_doc.to_dict() or {}).get("oficial") or 0.0)
+        except Exception as e:
+            logger.warning("No se pudo leer tasas_actuales/latest previo: %s", e)
 
     # Cargar registro existente del día (memoria o Firestore mensual)
     with _cache_lock:
@@ -342,6 +385,7 @@ def _actualizar_registro_diario_y_firestore(nuevos: dict) -> None:
             )
             logger.info("Guardado en Firestore: historial_mensual/%s (%s, %d muestras P2P)",
                         mes_id, hoy_vet, nuevas_muestras)
+            _notificar_cambio_bcv_fcm(anterior_oficial, nuevos)
         except Exception as e:
             logger.warning("Error escribiendo en Firestore: %s", e)
 
