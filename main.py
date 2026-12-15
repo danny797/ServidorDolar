@@ -128,6 +128,16 @@ def consultar_binance(tipo_orden: str) -> float:
         return 0.0
 
 
+def _parsear_numero_bcv(texto: str) -> float:
+    limpio = texto.strip().replace(" ", "")
+    if "," in limpio and "." in limpio:
+        # Formato venezolano/español: "1.009,71079197" -> "1009.71079197"
+        limpio = limpio.replace(".", "").replace(",", ".")
+    elif "," in limpio:
+        limpio = limpio.replace(",", ".")
+    return float(limpio)
+
+
 def obtener_tasas_bcv() -> dict:
     resultados = {"dolar": 0.0, "euro": 0.0}
     try:
@@ -137,11 +147,11 @@ def obtener_tasas_bcv() -> dict:
 
         div_dolar = soup.find("div", {"id": "dolar"})
         if div_dolar and div_dolar.find("strong"):
-            resultados["dolar"] = float(div_dolar.find("strong").text.strip().replace(",", "."))
+            resultados["dolar"] = _parsear_numero_bcv(div_dolar.find("strong").text)
 
         div_euro = soup.find("div", {"id": "euro"})
         if div_euro and div_euro.find("strong"):
-            resultados["euro"] = float(div_euro.find("strong").text.strip().replace(",", "."))
+            resultados["euro"] = _parsear_numero_bcv(div_euro.find("strong").text)
     except Exception as e:
         logger.warning("Error raspando BCV directo: %s", e)
     return resultados
