@@ -46,6 +46,7 @@ _session.headers.update({
 
 _cache_lock = threading.Lock()
 _refresh_lock = threading.Lock()
+_firestore_lock = threading.Lock()
 _cache_data: dict | None = None
 _cache_timestamp = 0.0
 _historial_cache: dict[str, dict] = {}   # "YYYY-MM-DD" -> registro diario
@@ -68,30 +69,33 @@ def obtener_firestore():
     if _firestore_init_done:
         return _firestore_db
 
-    _firestore_init_done = True
-    if firebase_admin is None:
-        logger.info("firebase-admin no instalado; persistencia Firestore desactivada.")
-        return None
+    with _firestore_lock:
+        if _firestore_init_done:
+            return _firestore_db
+        _firestore_init_done = True
+        if firebase_admin is None:
+            logger.info("firebase-admin no instalado; persistencia Firestore desactivada.")
+            return None
 
-    try:
-        if not firebase_admin._apps:
-            raw_json = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
-            cred_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
-            if raw_json:
-                cred = credentials.Certificate(json.loads(raw_json))
-                firebase_admin.initialize_app(cred)
-            elif cred_path and os.path.exists(cred_path):
-                cred = credentials.Certificate(cred_path)
-                firebase_admin.initialize_app(cred)
-            else:
-                logger.info("Sin credenciales FIREBASE_SERVICE_ACCOUNT_JSON; solo modo memoria.")
-                return None
+        try:
+            if not firebase_admin._apps:
+                raw_json = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+                cred_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+                if raw_json:
+                    cred = credentials.Certificate(json.loads(raw_json))
+                    firebase_admin.initialize_app(cred)
+                elif cred_path and os.path.exists(cred_path):
+                    cred = credentials.Certificate(cred_path)
+                    firebase_admin.initialize_app(cred)
+                else:
+                    logger.info("Sin credenciales FIREBASE_SERVICE_ACCOUNT_JSON; solo modo memoria.")
+                    return None
 
-        _firestore_db = firestore.client()
-        logger.info("Conectado a Cloud Firestore correctamente.")
-    except Exception as e:
-        logger.warning("No se pudo inicializar Firestore Admin SDK: %s", e)
-        _firestore_db = None
+            _firestore_db = firestore.client()
+            logger.info("Conectado a Cloud Firestore correctamente.")
+        except Exception as e:
+            logger.warning("No se pudo inicializar Firestore Admin SDK: %s", e)
+            _firestore_db = None
 
     return _firestore_db
 
@@ -335,7 +339,7 @@ def _actualizar_registro_diario_y_firestore(nuevos: dict) -> None:
     anterior_oficial = 0.0
     if db is not None:
         try:
-            latest_doc = db.collection("tasas_actuales").document("latest").get()
+            latest_doc = db.collection("tasas_actuales").document("latest").get(timeout=10.0)
             if latest_doc.exists:
                 anterior_oficial = float((latest_doc.to_dict() or {}).get("oficial") or 0.0)
         except Exception as e:
@@ -347,7 +351,7 @@ def _actualizar_registro_diario_y_firestore(nuevos: dict) -> None:
 
     if not existente and db is not None:
         try:
-            doc = db.collection("historial_mensual").document(mes_id).get()
+            doc = db.collection("historial_mensual").document(mes_id).get(timeout=10.0)
             if doc.exists:
                 dias = (doc.to_dict() or {}).get("dias") or {}
                 if hoy_vet in dias and isinstance(dias[hoy_vet], dict):
@@ -384,7 +388,7 @@ def _actualizar_registro_diario_y_firestore(nuevos: dict) -> None:
 
     if db is not None:
         try:
-            db.collection("tasas_actuales").document("latest").set(nuevos)
+            db.collection("tasas_actuales").document("latest").set(nuevos, timeout=10.0)
             db.collection("historial_mensual").document(mes_id).set(
                 {
                     "mes": mes_id,
@@ -392,6 +396,7 @@ def _actualizar_registro_diario_y_firestore(nuevos: dict) -> None:
                     "dias": {hoy_vet: registro_dia},
                 },
                 merge=True,
+                timeout=10.0,
             )
             logger.info("Guardado en Firestore: historial_mensual/%s (%s, %d muestras P2P)",
                         mes_id, hoy_vet, nuevas_muestras)
@@ -415,7 +420,7 @@ def _cargar_historial_desde_firestore_si_necesario() -> dict[str, dict]:
                 db.collection("historial_mensual")
                 .order_by("mes", direction=firestore.Query.DESCENDING)
                 .limit(6)
-                .stream()
+                .stream(timeout=10.0)
             )
             for doc in docs:
                 dias = (doc.to_dict() or {}).get("dias") or {}
@@ -510,7 +515,7 @@ def health():
         "cache_listo": _cache_data is not None,
         "cache_edad_seg": edad,
         "cache_ttl_seg": CACHE_TTL_SECONDS,
-        "firestore_activo": obtener_firestore() is not None,
+        "firestore_activo": _firestore_db is not None,
     })
 
 
